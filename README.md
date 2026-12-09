@@ -165,6 +165,30 @@ kernel steps. Builder identity and cache usage are printed before/after the buil
 These controls are not a measured speedup: verify warm-run timings and Blacksmith's
 successful cache-commit log in real CI.
 
+### Local builder hygiene
+
+Local builds use a `docker-container` Buildx builder (`talos-dgx-kernel`), whose
+cache lives in its own BuildKit state volume and ignores Docker's `daemon.json`
+GC settings. `make builder` automatically passes `buildkitd.toml` via
+`BUILDKITD_CONFIG` (`[worker.oci]` with `gc = true`, `reservedSpace = "25GB"`,
+`maxUsedSpace = "40GB"`, `minFreeSpace = "20%"`) so a warm single-page ThinLTO
+kernel build stays cached without unbounded disk growth. Override with
+`BUILDKITD_CONFIG=/path/to/custom.toml` or disable with `BUILDKITD_CONFIG=`.
+CI (`REQUIRE_EXISTING_BUILDER=true`) uses Blacksmith's persisted remote builders
+and never creates, prunes, or removes a builder.
+
+Between local build sessions, inspect or reclaim builder storage with:
+
+```sh
+make cache-usage    # inspect BuildKit cache usage
+make cache-prune    # prune BuildKit cache inside the local builder
+make builder-rm     # remove the local builder container and state volume
+```
+
+If you run local builds in a dedicated macOS Colima VM, raw VM disks do not
+automatically shrink on APFS after pruning inside the guest; tear down the
+ephemeral profile including its data disk when done (`colima delete <profile> --data`).
+
 ### Talos source adaptation
 
 Each page size gets a separate checkout of pinned Talos commit

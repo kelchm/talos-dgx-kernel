@@ -1,0 +1,14 @@
+# Local BuildKit daemon configuration for `make builder` (docker-container).
+# CI uses Blacksmith's preconfigured remote builders and does not read this file.
+#
+# A warm single-page Linux 6.18 ThinLTO + Talos build needs ~25 GB of cache;
+# capping total usage at 40 GB prevents multi-variant local builds from growing
+# container runtime disks unboundedly. Override with BUILDKITD_CONFIG=... or
+# disable with BUILDKITD_CONFIG= (empty).
+
+[worker.oci]
+  enabled = true
+  gc = true
+  reservedSpace = "25GB"
+  maxUsedSpace = "40GB"
+  minFreeSpace = "20%"

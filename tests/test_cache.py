@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,6 +60,101 @@ class CacheContract(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn("create", log.read_text())
             self.assertIn("Required persisted builder missing", result.stderr)
+
+    def test_local_buildkitd_config_caps_oci_gc(self):
+        with (ROOT / "buildkitd.toml").open("rb") as file:
+            config = tomllib.load(file)
+        oci = config["worker"]["oci"]
+        self.assertIs(oci["enabled"], True)
+        self.assertIs(oci["gc"], True)
+        self.assertEqual(oci["reservedSpace"], "25GB")
+        self.assertEqual(oci["maxUsedSpace"], "40GB")
+        self.assertEqual(oci["minFreeSpace"], "20%")
+
+    def test_local_builder_passes_buildkitd_config_and_allows_override(self):
+        with tempfile.TemporaryDirectory() as temp:
+            executable = Path(temp) / "docker"
+            marker = Path(temp) / "created"
+            log = Path(temp) / "calls"
+            executable.write_text(
+                '#!/bin/sh\n'
+                'printf "%s\\n" "$*" >> "$TEST_DOCKER_LOG"\n'
+                'if [ "$1" = "buildx" ] && [ "$2" = "inspect" ]; then\n'
+                '  [ -f "$TEST_CREATED_MARKER" ] && exit 0 || exit 1\n'
+                'fi\n'
+                'if [ "$1" = "buildx" ] && [ "$2" = "create" ]; then\n'
+                '  touch "$TEST_CREATED_MARKER"\n'
+                'fi\n'
+                'exit 0\n'
+            )
+            executable.chmod(0o755)
+            base_env = dict(
+                os.environ,
+                PATH=temp + os.pathsep + os.environ["PATH"],
+                TEST_DOCKER_LOG=str(log),
+                TEST_CREATED_MARKER=str(marker),
+            )
+            cases = (
+                ((), f"--buildkitd-config {ROOT / 'buildkitd.toml'}"),
+                (("BUILDKITD_CONFIG=/tmp/custom-buildkitd.toml",), "--buildkitd-config /tmp/custom-buildkitd.toml"),
+                (("BUILDKITD_CONFIG=",), None),
+            )
+            for extra_args, expected_flag in cases:
+                with self.subTest(extra_args=extra_args):
+                    log.unlink(missing_ok=True)
+                    marker.unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ["make", "builder", "BUILDER=local-test", *extra_args],
+                        cwd=ROOT,
+                        env=base_env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    create_lines = [line for line in log.read_text().splitlines() if line.startswith("buildx create ")]
+                    self.assertEqual(len(create_lines), 1)
+                    if expected_flag is None:
+                        self.assertNotIn("--buildkitd-config", create_lines[0])
+                    else:
+                        self.assertIn(expected_flag, create_lines[0])
+
+    def test_cache_prune_and_builder_rm_respect_required_builder(self):
+        with tempfile.TemporaryDirectory() as temp:
+            executable = Path(temp) / "docker"
+            log = Path(temp) / "calls"
+            executable.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$TEST_DOCKER_LOG"\nexit 0\n')
+            executable.chmod(0o755)
+            env = dict(os.environ, PATH=temp + os.pathsep + os.environ["PATH"], TEST_DOCKER_LOG=str(log))
+            for target, message in (
+                ("cache-prune", "Refusing to prune required persisted builder"),
+                ("builder-rm", "Refusing to remove required persisted builder"),
+            ):
+                log.unlink(missing_ok=True)
+                blocked = subprocess.run(
+                    ["make", target, "BUILDER=blacksmith-required", "REQUIRE_EXISTING_BUILDER=true"],
+                    cwd=ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(blocked.returncode, 0)
+                self.assertIn(message, blocked.stderr)
+                self.assertFalse(log.exists())
+
+            for target, expected_cmd in (
+                ("cache-prune", "buildx prune --builder local-test --force"),
+                ("builder-rm", "buildx rm --force local-test"),
+            ):
+                log.unlink(missing_ok=True)
+                allowed = subprocess.run(
+                    ["make", target, "BUILDER=local-test"],
+                    cwd=ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(allowed.returncode, 0, allowed.stderr)
+                self.assertEqual(log.read_text().strip(), expected_cmd)
 
     def test_narrow_mounts_and_compile_output_reuse(self):
         dockerfile = (ROOT / "Dockerfile").read_text()

@@ -38,6 +38,7 @@ BUILDER     ?= talos-dgx-kernel
 REQUIRE_EXISTING_BUILDER ?= false
 MODULE_SIGNING_CERT_SHA256 = $(shell bash scripts/signing-key-id.sh "$(SIGNING_KEY)" 2>/dev/null)
 BUILDKIT_IMAGE := moby/buildkit:v0.33.1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+BUILDKITD_CONFIG ?= $(CURDIR)/buildkitd.toml
 
 OUT       := $(CURDIR)/_out
 TALOS_SRC := $(CURDIR)/.work/talos-$(KERNEL_PAGE_SIZE)
@@ -54,7 +55,7 @@ BAKE := docker buildx bake --builder $(BUILDER) --progress $(PROGRESS) --allow f
 IMAGER_RUN := docker run --rm -i --env SOURCE_DATE_EPOCH \
 	--volume $(OUT)/oci:/oci:ro --volume $(VARIANT_OUT):/out $(IMAGER) - --output /out
 
-.PHONY: all page finalize variant package builder signing-key check-signing-key kernel dispram toolkit talos-source talos installer iso push release test cache-usage print-variant verify
+.PHONY: all page finalize variant package builder builder-rm signing-key check-signing-key kernel dispram toolkit talos-source talos installer iso push release test cache-usage cache-prune print-variant verify
 
 # Intentionally ordered even under make -j: no dual 16-worker Linux compiles.
 all:
@@ -82,9 +83,13 @@ variant: dispram toolkit talos
 builder:
 	@if ! docker buildx inspect $(BUILDER) >/dev/null 2>&1; then \
 		test "$(REQUIRE_EXISTING_BUILDER)" != true || { echo "Required persisted builder missing: $(BUILDER)" >&2; exit 1; }; \
-		docker buildx create --name $(BUILDER) --driver docker-container --driver-opt image=$(BUILDKIT_IMAGE); \
+		docker buildx create --name $(BUILDER) --driver docker-container --driver-opt image=$(BUILDKIT_IMAGE)$(if $(BUILDKITD_CONFIG), --buildkitd-config "$(BUILDKITD_CONFIG)"); \
 	fi
 	docker buildx inspect $(BUILDER)
+
+builder-rm:
+	@test "$(REQUIRE_EXISTING_BUILDER)" != true || { echo "Refusing to remove required persisted builder: $(BUILDER)" >&2; exit 1; }
+	docker buildx rm --force $(BUILDER)
 
 signing-key: $(SIGNING_KEY)
 $(SIGNING_KEY):
@@ -157,6 +162,10 @@ test:
 
 cache-usage:
 	docker buildx du --builder $(BUILDER)
+
+cache-prune:
+	@test "$(REQUIRE_EXISTING_BUILDER)" != true || { echo "Refusing to prune required persisted builder: $(BUILDER)" >&2; exit 1; }
+	docker buildx prune --builder $(BUILDER) --force
 
 print-variant:
 	@printf '%s\n' '$(VARIANT)' '$(KERNEL_RELEASE)' '$(KBUILD_BUILD_VERSION)' '$(KERNEL_CONFIG)' '$(TALOS_SRC)' '$(IMAGER)' '$(TAG)'
